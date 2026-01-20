@@ -6,6 +6,7 @@ Coordinates all agents and provides chat interface for human interaction
 import sys
 import time
 import asyncio
+import json
 from datetime import datetime
 from typing import Dict, Any, Optional, List, Callable
 from dataclasses import dataclass
@@ -140,49 +141,72 @@ CONVERSATION STYLE:
         analysis = self._analyze_command(command)
         
         # Route to appropriate handler
-        if analysis['type'] == 'chat':
-            return self._handle_chat(command)
-        elif analysis['type'] == 'task':
-            return self._handle_task(command, analysis)
-        elif analysis['type'] == 'system':
+        if analysis.get('type') == 'task':
+            return self._handle_task(analysis.get('task', command), analysis)
+        elif analysis.get('type') == 'system':
             return self._handle_system_command(command, analysis)
-        else:
+        else:  # Default to chat
             return self._handle_chat(command)
     
     def _analyze_command(self, command: str) -> Dict[str, Any]:
-        """Analyze a command to determine how to handle it"""
+        """
+        Analyze a command using AI to determine intent, agent, and task.
+        """
         command_lower = command.lower().strip()
-        
-        # System commands
+
+        # System commands (hardcoded for reliability)
         system_commands = {
-            'status': 'status',
-            'start': 'start_autonomous',
-            'stop': 'stop_autonomous',
-            'pause': 'pause',
-            'resume': 'resume',
-            'publish': 'publish',
-            'optimize': 'optimize',
-            'evolve': 'evolve',
-            'help': 'help'
+            'status': 'status', 'start': 'start_autonomous', 'stop': 'stop_autonomous',
+            'pause': 'pause', 'resume': 'resume', 'publish': 'publish',
+            'optimize': 'optimize', 'evolve': 'evolve', 'help': 'help'
         }
-        
         for keyword, cmd_type in system_commands.items():
             if command_lower.startswith(keyword):
                 return {'type': 'system', 'command': cmd_type}
+
+        # AI-powered analysis for tasks and chat
+        prompt = f"""Analyze the following user command and classify it.
+
+User Command: "{command}"
+
+Respond with a JSON object with three keys:
+1. "type": One of "task", "chat", or "system".
+2. "agent": If it's a task, suggest the best agent. Available agents are:
+   - "feature_architect": For Python code, backend, scripts, system-level tasks.
+   - "web_architect": For HTML, CSS, JavaScript, web pages, frontend.
+   - "general": For other tasks or when unsure.
+3. "task": The detailed task description for the agent.
+
+Examples:
+- "create a python script to monitor cpu" -> {{"type": "task", "agent": "feature_architect", "task": "Create a Python script to monitor CPU usage"}}
+- "build a simple html page with a button" -> {{"type": "task", "agent": "web_architect", "task": "Build a simple HTML page with a button"}}
+- "how are you?" -> {{"type": "chat", "agent": null, "task": null}}
+- "can you fix the bug in the login system" -> {{"type": "task", "agent": "feature_architect", "task": "Fix the bug in the login system"}}
+- "make a cyberpunk themed dashboard" -> {{"type": "task", "agent": "web_architect", "task": "Create a cyberpunk-themed web dashboard"}}
+
+Analyze this command: "{command}"
+"""
         
-        # Task detection
-        task_keywords = ['create', 'build', 'make', 'write', 'fix', 'update', 'add', 'implement', 'modify']
-        if any(command_lower.startswith(kw) for kw in task_keywords):
-            # Determine task type
-            if any(word in command_lower for word in ['html', 'css', 'web', 'page', 'game', 'frontend']):
-                return {'type': 'task', 'agent': 'web_architect', 'task': command}
-            elif any(word in command_lower for word in ['python', 'script', 'agent', 'backend', 'api']):
-                return {'type': 'task', 'agent': 'feature_architect', 'task': command}
-            else:
-                return {'type': 'task', 'agent': 'auto', 'task': command}
-        
-        # Default to chat
-        return {'type': 'chat'}
+        try:
+            result = self.ai_service.generate(prompt, max_tokens=150)
+            if result.success:
+                # Clean the response to ensure it's valid JSON
+                cleaned_text = result.text.strip()
+                if cleaned_text.startswith("```json"):
+                    cleaned_text = cleaned_text[7:-4].strip()
+
+                analysis = json.loads(cleaned_text)
+
+                # Basic validation
+                if 'type' in analysis and 'agent' in analysis:
+                    self.log_info(f"AI analysis result: {analysis}")
+                    return analysis
+
+        except (json.JSONDecodeError, KeyError) as e:
+            self.log_error(f"AI analysis failed: {e}. Defaulting to chat.", e)
+
+        # Fallback for safety
+        return {'type': 'chat', 'agent': None, 'task': command}
     
     def _handle_chat(self, message: str) -> AgentResult:
         """Handle a chat message"""
@@ -225,28 +249,20 @@ If you need more information, ask for it."""
             )
     
     def _handle_task(self, command: str, analysis: Dict[str, Any]) -> AgentResult:
-        """Handle a task request"""
-        agent_name = analysis.get('agent', 'auto')
-        
-        # Auto-detect agent if needed
-        if agent_name == 'auto':
-            # Use TaskDecomposer to analyze
-            decomp_result = self.agents.task_decomposer.run(command)
-            if decomp_result.success and decomp_result.data:
-                plan = decomp_result.data.get('plan')
-                if plan and plan.subtasks:
-                    agent_name = plan.subtasks[0].agent.lower().replace('architect', '_architect')
-        
-        # Route to agent
-        if 'web' in agent_name:
-            result = self.agents.web_architect.run(command)
-        elif 'feature' in agent_name or 'python' in agent_name:
-            result = self.agents.feature_architect.run(command)
-        elif 'optimizer' in agent_name:
-            result = self.agents.system_optimizer.run()
-        else:
-            # Default to feature architect
-            result = self.agents.feature_architect.run(command)
+        """Handle a task request using AI-driven routing."""
+        agent_name = analysis.get('agent', 'general')
+        task_description = analysis.get('task', command)
+
+        self.log_info(f"Routing task to '{agent_name}': {task_description[:100]}")
+
+        # Route to the appropriate agent
+        if agent_name == 'web_architect':
+            result = self.agents.web_architect.run(task_description)
+        elif agent_name == 'feature_architect':
+            result = self.agents.feature_architect.run(task_description)
+        else: # Default/general
+            # For now, default to feature_architect for general tasks
+            result = self.agents.feature_architect.run(task_description)
         
         # Log result
         if result.success:
